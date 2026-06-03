@@ -11,7 +11,10 @@ import pyglet
 from pyglet.gl import (
     GL_CULL_FACE,
     GL_DEPTH_TEST,
+    GL_TEXTURE0,
     GL_TRIANGLES,
+    glActiveTexture,
+    glBindTexture,
     glClearColor,
     glDisable,
     glEnable,
@@ -21,6 +24,7 @@ from pyglet.math import Mat4, Vec3
 
 
 SUPPORTED_EXTENSIONS = {".gltf", ".glb"}
+SUPPORTED_TEXTURE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tga"}
 TYPE_COUNTS = {
     "SCALAR": 1,
     "VEC2": 2,
@@ -41,6 +45,7 @@ COMPONENT_TYPES = {
 VERTEX_SHADER = """#version 330 core
 in vec3 position;
 in vec3 normal;
+in vec2 tex_coord;
 
 uniform mat4 projection;
 uniform mat4 view;
@@ -48,21 +53,25 @@ uniform mat4 model;
 
 out vec3 vertex_normal;
 out vec3 world_position;
+out vec2 fragment_tex_coord;
 
 void main()
 {
     vec4 world = model * vec4(position, 1.0);
     world_position = world.xyz;
     vertex_normal = mat3(transpose(inverse(model))) * normal;
+    fragment_tex_coord = tex_coord;
     gl_Position = projection * view * world;
 }
 """
 FRAGMENT_SHADER = """#version 330 core
 in vec3 vertex_normal;
 in vec3 world_position;
+in vec2 fragment_tex_coord;
 
 uniform vec3 base_color;
 uniform vec3 light_direction;
+uniform sampler2D base_texture;
 
 out vec4 final_color;
 
@@ -70,7 +79,8 @@ void main()
 {
     vec3 normal = normalize(vertex_normal);
     float diffuse = max(dot(normal, normalize(-light_direction)), 0.0);
-    vec3 color = base_color * (0.28 + diffuse * 0.72);
+    vec3 texture_color = texture(base_texture, fragment_tex_coord).rgb;
+    vec3 color = texture_color * base_color * (0.28 + diffuse * 0.72);
     final_color = vec4(color, 1.0);
 }
 """
@@ -80,6 +90,7 @@ void main()
 class PrimitiveData:
     positions: list[float]
     normals: list[float] | None
+    tex_coords: list[float] | None
     indices: list[int] | None
     mode: int
 
@@ -130,8 +141,41 @@ def choose_gltf_path(raw_path):
     return None
 
 
+def choose_texture_path(raw_path):
+    path = Path(raw_path.strip().strip('"')).expanduser()
+
+    if path.is_file() and path.suffix.lower() in SUPPORTED_TEXTURE_EXTENSIONS:
+        return path
+
+    print("Enter a valid base colour texture path (.png, .jpg, .jpeg, .bmp, or .tga).")
+    return None
+
+
 def make_default_normals(vertex_count):
     return [0.0, 1.0, 0.0] * vertex_count
+
+
+def make_planar_tex_coords(positions):
+    if not positions:
+        return []
+
+    xs = positions[0::3]
+    zs = positions[2::3]
+    min_x = min(xs)
+    max_x = max(xs)
+    min_z = min(zs)
+    max_z = max(zs)
+    width = max(max_x - min_x, 0.000001)
+    depth = max(max_z - min_z, 0.000001)
+    tex_coords = []
+
+    for index in range(0, len(positions), 3):
+        tex_coords.extend([
+            (positions[index] - min_x) / width,
+            (positions[index + 2] - min_z) / depth,
+        ])
+
+    return tex_coords
 
 
 def collect_positions(primitives):
@@ -229,12 +273,28 @@ def read_accessor(gltf, buffers, accessor_index):
     stride = buffer_view.get("byteStride", item_size)
     values = []
     format_string = "<" + component_format * component_count
+    normalized = accessor.get("normalized", False)
 
     for item_index in range(count):
         item_offset = offset + item_index * stride
-        values.extend(struct.unpack_from(format_string, buffer, item_offset))
+        item_values = struct.unpack_from(format_string, buffer, item_offset)
+        if normalized:
+            item_values = tuple(normalize_component(value, accessor["componentType"]) for value in item_values)
+        values.extend(item_values)
 
     return values
+
+
+def normalize_component(value, component_type):
+    if component_type == 5120:
+        return max(value / 127.0, -1.0)
+    if component_type == 5121:
+        return value / 255.0
+    if component_type == 5122:
+        return max(value / 32767.0, -1.0)
+    if component_type == 5123:
+        return value / 65535.0
+    return value
 
 
 def load_primitives(model_path):
@@ -264,10 +324,17 @@ def load_primitives(model_path):
                     continue
 
                 normal_index = attributes.get("NORMAL")
+                tex_coord_index = attributes.get("TEXCOORD_0")
+                positions = read_accessor(gltf, buffers, position_index)
                 primitives.append(
                     PrimitiveData(
-                        positions=read_accessor(gltf, buffers, position_index),
+                        positions=positions,
                         normals=read_accessor(gltf, buffers, normal_index) if normal_index is not None else None,
+                        tex_coords=(
+                            read_accessor(gltf, buffers, tex_coord_index)
+                            if tex_coord_index is not None
+                            else make_planar_tex_coords(positions)
+                        ),
                         indices=read_accessor(gltf, buffers, primitive["indices"]) if "indices" in primitive else None,
                         mode=primitive.get("mode", GL_TRIANGLES),
                     )
@@ -282,16 +349,46 @@ def load_primitives(model_path):
     return primitives
 
 
+class TexturedShaderGroup(pyglet.graphics.Group):
+    def __init__(self, program, texture, order=0, parent=None):
+        super().__init__(order, parent)
+        self.program = program
+        self.texture = texture
+
+    def set_state(self):
+        self.program.use()
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(self.texture.target, self.texture.id)
+
+    def unset_state(self):
+        glBindTexture(self.texture.target, 0)
+        self.program.stop()
+
+    def __eq__(self, other):
+        return (
+            self.__class__ is other.__class__
+            and self.order == other.order
+            and self.program == other.program
+            and self.texture == other.texture
+            and self.parent == other.parent
+        )
+
+    def __hash__(self):
+        return hash((self.order, self.parent, self.program, self.texture))
+
+
 class ModelViewport(pyglet.window.Window):
-    def __init__(self, model_path):
+    def __init__(self, model_path, texture_path):
         super().__init__(1280, 720, caption=f"Live Model Updater - {model_path.name}", resizable=True)
         self.model_path = model_path
+        self.texture_path = texture_path
         self.batch = pyglet.graphics.Batch()
         self.program = ShaderProgram(
             Shader(VERTEX_SHADER, "vertex"),
             Shader(FRAGMENT_SHADER, "fragment"),
         )
-        self.group = pyglet.graphics.ShaderGroup(self.program)
+        self.texture = pyglet.image.load(str(texture_path)).get_texture()
+        self.group = TexturedShaderGroup(self.program, self.texture)
         self.rotation_x = 25.0
         self.rotation_y = -35.0
         self.zoom = 6.0
@@ -318,9 +415,11 @@ class ModelViewport(pyglet.window.Window):
                 continue
 
             normals = primitive.normals or make_default_normals(primitive.vertex_count)
+            tex_coords = primitive.tex_coords or make_planar_tex_coords(primitive.positions)
             vertex_data = {
                 "position": ("f", primitive.positions),
                 "normal": ("f", normals),
+                "tex_coord": ("f", tex_coords),
             }
 
             if primitive.indices is None:
@@ -387,8 +486,9 @@ class ModelViewport(pyglet.window.Window):
         self.program["projection"] = self.projection
         self.program["view"] = self.get_view_matrix()
         self.program["model"] = self.get_model_matrix()
-        self.program["base_color"] = (0.74, 0.78, 0.82)
+        self.program["base_color"] = (1.0, 1.0, 1.0)
         self.program["light_direction"] = self.get_camera_light_direction()
+        self.program["base_texture"] = 0
         self.batch.draw()
 
 
@@ -399,8 +499,12 @@ def main():
     if gltf_path is None:
         return
 
+    texture_path = choose_texture_path(input("Enter a base colour texture path: "))
+    if texture_path is None:
+        return
+
     print(f"Loading {gltf_path}")
-    ModelViewport(gltf_path)
+    ModelViewport(gltf_path, texture_path)
     pyglet.app.run()
 
 

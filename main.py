@@ -365,16 +365,10 @@ class TexturedShaderGroup(pyglet.graphics.Group):
         self.program.stop()
 
     def __eq__(self, other):
-        return (
-            self.__class__ is other.__class__
-            and self.order == other.order
-            and self.program == other.program
-            and self.texture == other.texture
-            and self.parent == other.parent
-        )
+        return self is other
 
     def __hash__(self):
-        return hash((self.order, self.parent, self.program, self.texture))
+        return id(self)
 
 
 class ModelViewport(pyglet.window.Window):
@@ -387,7 +381,9 @@ class ModelViewport(pyglet.window.Window):
             Shader(VERTEX_SHADER, "vertex"),
             Shader(FRAGMENT_SHADER, "fragment"),
         )
-        self.texture = pyglet.image.load(str(texture_path)).get_texture()
+        self.texture = self.load_texture()
+        self.texture_signature = self.get_texture_signature()
+        self.texture_error_signature = None
         self.group = TexturedShaderGroup(self.program, self.texture)
         self.rotation_x = 25.0
         self.rotation_y = -35.0
@@ -407,7 +403,46 @@ class ModelViewport(pyglet.window.Window):
         self.create_vertex_lists(primitives)
         self.update_projection()
 
-        pyglet.clock.schedule_interval(lambda _dt: None, 1 / 60)
+        pyglet.clock.schedule_interval(self.update, 1 / 60)
+
+    def get_texture_signature(self):
+        stat = self.texture_path.stat()
+        return stat.st_mtime_ns, stat.st_size
+
+    def load_texture(self):
+        return pyglet.image.load(str(self.texture_path)).get_texture()
+
+    def reload_texture_if_changed(self):
+        try:
+            signature = self.get_texture_signature()
+        except OSError as error:
+            if self.texture_error_signature != str(error):
+                print(f"Could not check texture file: {error}")
+                self.texture_error_signature = str(error)
+            return
+
+        if signature == self.texture_signature:
+            return
+
+        try:
+            new_texture = self.load_texture()
+        except Exception as error:  # noqa: BLE001 - keep old texture while the file is being rewritten.
+            error_signature = f"{signature}: {error}"
+            if self.texture_error_signature != error_signature:
+                print(f"Texture changed but could not be reloaded yet: {error}")
+                self.texture_error_signature = error_signature
+            return
+
+        old_texture = self.texture
+        self.texture = new_texture
+        self.group.texture = new_texture
+        self.texture_signature = signature
+        self.texture_error_signature = None
+        old_texture.delete()
+        print(f"Reloaded texture: {self.texture_path}")
+
+    def update(self, _dt):
+        self.reload_texture_if_changed()
 
     def create_vertex_lists(self, primitives):
         for primitive in primitives:

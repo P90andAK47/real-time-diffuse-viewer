@@ -353,15 +353,22 @@ class ModelViewport(pyglet.window.Window):
             @ Mat4.from_translation(-self.center)
         )
 
-    def get_view_matrix(self):
+    def get_camera_position(self):
         pitch = math.radians(self.rotation_x)
         yaw = math.radians(self.rotation_y)
-        eye = Vec3(
+        return Vec3(
             self.zoom * math.cos(pitch) * math.sin(yaw),
             self.zoom * math.sin(pitch),
             self.zoom * math.cos(pitch) * math.cos(yaw),
         )
+
+    def get_view_matrix(self):
+        eye = self.get_camera_position()
         return Mat4.look_at(eye, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0))
+
+    def get_camera_light_direction(self):
+        camera_position = self.get_camera_position()
+        return (-camera_position).normalize()
 
     def on_resize(self, width, height):
         super().on_resize(width, height)
@@ -381,7 +388,7 @@ class ModelViewport(pyglet.window.Window):
         self.program["view"] = self.get_view_matrix()
         self.program["model"] = self.get_model_matrix()
         self.program["base_color"] = (0.74, 0.78, 0.82)
-        self.program["light_direction"] = (-0.45, -0.8, -0.35)
+        self.program["light_direction"] = self.get_camera_light_direction()
         self.batch.draw()
 
 
